@@ -1,7 +1,11 @@
 """Report scheduling, delivery, and export for the operations console."""
 
+
+import csv
+import re
+import sqlite3
+
 from dataclasses import dataclass
-from itertools import islice
 from pathlib import Path
 
 
@@ -9,15 +13,59 @@ DELIVERY_QUEUE = "report-dispatch"
 EXPORT_BATCH_SIZE = 50
 
 
-def migrate(db):
-    """Run numbered migrations on a new or existing database."""
-    version = db.execute("PRAGMA user_version").fetchone()[0]
-    for path in sorted(Path(__file__).with_name("migrations").glob("*.sql")):
-        number = int(path.name.split("_", 1)[0])
-        if number > version:
-            with db:
-                db.executescript(f"BEGIN;\n{path.read_text()}\nPRAGMA user_version = {number};\nCOMMIT;")
 
+def _execute_migration(db, script):
+    """Execute complete SQLite statements without committing the caller's transaction."""
+    statement = ""
+    for character in script:
+        statement += character
+        if character == ";" and sqlite3.complete_statement(statement):
+            sql = statement.strip()
+            if sql:
+                db.execute(sql)
+            statement = ""
+
+    remainder = statement.strip()
+    # A comment-only tail is valid; unfinished SQL is not.
+    remainder = re.sub(r"/\*.*?\*/", "", remainder, flags=re.S)
+    remainder = re.sub(r"--[^\n]*", "", remainder)
+    if remainder.strip():
+        raise sqlite3.OperationalError("Incomplete migration statement")
+
+
+def migrate(db):
+    """Apply numbered migrations atomically under a SQLite write lock."""
+    migrations_dir = Path(__file__).with_name("migrations")
+    migrations = []
+    for path in migrations_dir.glob("*.sql"):
+        try:
+            number = int(path.name.split("_", 1)[0])
+        except ValueError as exc:
+            raise ValueError(f"Invalid migration filename: {path.name}") from exc
+        migrations.append((number, path))
+
+    migrations.sort(key=lambda item: item[0])
+    numbers = [number for number, _ in migrations]
+    if len(numbers) != len(set(numbers)):
+        raise ValueError("Duplicate migration version")
+
+    # Preserve the legacy behavior for callers that already have a transaction.
+    if db.in_transaction:
+        db.commit()
+
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        for number, path in migrations:
+            if number > version:
+                _execute_migration(db, path.read_text())
+                db.execute(f"PRAGMA user_version = {number}")
+                version = number
+        db.execute("COMMIT")
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
 
 def schedule(db, report, scheduled_at):
     with db:
@@ -56,12 +104,17 @@ def write_export(db, output):
         output.write(",".join(map(str, row)) + "\n")
 
 
-def export_to_sink(db, send):
-    """Send consecutive batches to the archive sink; each call is one request."""
-    rows = iter(db.execute("SELECT id, report, scheduled_at FROM deliveries ORDER BY id"))
-    while batch := list(islice(rows, EXPORT_BATCH_SIZE)):
-        send(batch)
 
+def export_to_sink(db, send):
+    """Stage one consistent export snapshot, then send bounded batches."""
+    rows = db.execute(
+        "SELECT id, report, scheduled_at FROM deliveries ORDER BY id"
+    ).fetchall()
+
+    for offset in range(0, len(rows), EXPORT_BATCH_SIZE):
+        # A fresh list prevents a sink from mutating the staged snapshot.
+        batch = list(rows[offset:offset + EXPORT_BATCH_SIZE])
+        send(batch)
 
 def deliver_due(db, queue, now):
     """Deliver the due jobs on one queue in a single transaction."""
