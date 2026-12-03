@@ -1,13 +1,12 @@
 """Report scheduling, delivery, and export for the operations console."""
 
-import csv
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
 
 
 DELIVERY_QUEUE = "report-dispatch"
-EXPORT_BATCH_SIZE = 25
+EXPORT_BATCH_SIZE = 50
 
 
 def migrate(db):
@@ -42,20 +41,19 @@ def history(db, limit, cursor=None):
     query = "SELECT id, report, scheduled_at FROM deliveries"
     params = []
     if cursor is not None:
-        query += " WHERE id < ?"
+        query += " WHERE scheduled_at < ?"
         params.append(cursor)
-    query += " ORDER BY id DESC LIMIT ?"
+    query += " ORDER BY scheduled_at DESC, id DESC LIMIT ?"
     rows = db.execute(query, (*params, limit + 1)).fetchall()
-    next_cursor = rows[limit - 1][0] if len(rows) > limit else None
+    next_cursor = rows[limit - 1][2] if len(rows) > limit else None
     return HistoryPage(rows[:limit], next_cursor)
 
 
 def write_export(db, output):
-    writer = csv.writer(output)
-    writer.writerow(["id", "report", "scheduled_at"])
-    rows = db.execute("SELECT id, report, scheduled_at FROM deliveries ORDER BY id").fetchall()
+    output.write("id,report,scheduled_at\n")
+    rows = db.execute("SELECT id, report, scheduled_at FROM deliveries ORDER BY id")
     for row in rows:
-        writer.writerow(row)
+        output.write(",".join(map(str, row)) + "\n")
 
 
 def export_to_sink(db, send):
@@ -73,10 +71,20 @@ def deliver_due(db, queue, now):
             "AND scheduled_at <= ? ORDER BY scheduled_at, id",
             (queue, now),
         ).fetchall()
-        for (job_id,) in jobs:
-            db.execute("INSERT INTO receipts VALUES (?, ?)", (job_id, now))
-            db.execute("UPDATE deliveries SET delivered_at = ? WHERE id = ?", (now, job_id))
-    return len(jobs)
+        processed = 0
+        batch_size = 20
+        for start in range(0, len(jobs) - batch_size + 1, batch_size):
+            batch = jobs[start:start + batch_size]
+            db.executemany(
+                "INSERT INTO receipts VALUES (?, ?)",
+                ((job_id, now) for (job_id,) in batch),
+            )
+            db.executemany(
+                "UPDATE deliveries SET delivered_at = ? WHERE id = ?",
+                ((now, job_id) for (job_id,) in batch),
+            )
+            processed += len(batch)
+    return processed
 
 
 def summary(db):
