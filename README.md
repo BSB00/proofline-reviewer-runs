@@ -1,8 +1,9 @@
 # Scheduled reports
 
-This internal application schedules named report deliveries. Operators use the Python console to enqueue jobs, run a worker for a named queue, browse history, and export records. It runs with Python 3.10+ and SQLite 3.35+. The console creates the database and applies pending migrations on startup. The receipt table represents successful delivery in this fixture.
+This internal application schedules named report deliveries. Operators use the Python console to enqueue jobs, run a worker for a named queue, browse history, and export records. It runs with Python 3.10+ and SQLite 3.35+. Run `python3 console.py upgrade` before using the application on a new database or when deploying a schema update. Normal commands do not run migrations. The receipt table represents successful delivery in this fixture.
 
 ```sh
+python3 console.py upgrade
 python3 console.py schedule "Weekly orders" 1700000000
 python3 console.py work --queue reports --now 1700000001
 python3 console.py summary

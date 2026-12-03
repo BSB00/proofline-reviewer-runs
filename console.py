@@ -26,10 +26,13 @@ def main():
     commands.add_parser("export")
     commands.add_parser("summary")
     commands.add_parser("archive")
+    commands.add_parser("upgrade")
     args = parser.parse_args()
     with closing(sqlite3.connect(args.db)) as db:
-        reports.migrate(db)
-        if args.command == "schedule":
+        if args.command == "upgrade":
+            reports.migrate(db)
+            print(db.execute("PRAGMA user_version").fetchone()[0])
+        elif args.command == "schedule":
             print(reports.schedule(db, args.name, args.at))
         elif args.command == "work":
             print(reports.deliver_due(db, args.queue, args.now))
