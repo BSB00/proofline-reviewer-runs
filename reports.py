@@ -1,8 +1,8 @@
 """Report scheduling, delivery, and export for the operations console."""
 
 import csv
+import sqlite3
 from dataclasses import dataclass
-from itertools import islice
 from pathlib import Path
 
 
@@ -10,14 +10,49 @@ DELIVERY_QUEUE = "reports"
 EXPORT_BATCH_SIZE = 25
 
 
+def _execute_migration(db, script):
+    """Execute a SQL migration script statement by statement."""
+    statement = ""
+    for line in script.splitlines():
+        statement += line + "\n"
+        if sqlite3.complete_statement(statement):
+            sql = statement.strip()
+            if sql:
+                db.execute(sql)
+            statement = ""
+
+    if statement.strip():
+        raise sqlite3.OperationalError("Incomplete migration statement")
+
+
 def migrate(db):
-    """Run numbered migrations on a new or existing database."""
+    """Run numbered migrations atomically."""
+    migrations = sorted(
+        Path(__file__).with_name("migrations").glob("*.sql")
+    )
+
     version = db.execute("PRAGMA user_version").fetchone()[0]
-    for path in sorted(Path(__file__).with_name("migrations").glob("*.sql")):
-        number = int(path.name.split("_", 1)[0])
-        if number > version:
-            with db:
-                db.executescript(f"BEGIN;\n{path.read_text()}\nPRAGMA user_version = {number};\nCOMMIT;")
+    if not any(
+        int(path.name.split("_", 1)[0]) > version
+        for path in migrations
+    ):
+        return
+
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+
+        for path in migrations:
+            number = int(path.name.split("_", 1)[0])
+            if number > version:
+                _execute_migration(db, path.read_text())
+                db.execute(f"PRAGMA user_version = {number}")
+                version = number
+
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
 
 
 def schedule(db, report, scheduled_at):
@@ -60,9 +95,22 @@ def write_export(db, output):
 
 def export_to_sink(db, send):
     """Send consecutive batches to the archive sink; each call is one request."""
-    rows = iter(db.execute("SELECT id, report, scheduled_at FROM deliveries ORDER BY id"))
-    while batch := list(islice(rows, EXPORT_BATCH_SIZE)):
+    last_id = 0
+
+    while True:
+        cursor = db.execute(
+            "SELECT id, report, scheduled_at FROM deliveries "
+            "WHERE id > ? ORDER BY id LIMIT ?",
+            (last_id, EXPORT_BATCH_SIZE),
+        )
+        batch = cursor.fetchall()
+        cursor.close()
+
+        if not batch:
+            break
+
         send(batch)
+        last_id = batch[-1][0]
 
 
 def deliver_due(db, queue, now):
