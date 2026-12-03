@@ -29,6 +29,21 @@ def main():
     commands.add_parser("upgrade")
     args = parser.parse_args()
     with closing(sqlite3.connect(args.db)) as db:
+        if args.command != "upgrade":
+            initialized = db.execute(
+                "SELECT 1 FROM sqlite_master "
+                "WHERE type='table' AND name='deliveries'"
+            ).fetchone()
+            if not initialized:
+                print(
+                    "Database schema is not initialized. "
+                    "Run `python3 console.py --db "
+                    + repr(args.db)
+                    + " upgrade` first.",
+                    file=sys.stderr,
+                )
+                return 2
+
         if args.command == "upgrade":
             reports.migrate(db)
             print(db.execute("PRAGMA user_version").fetchone()[0])
